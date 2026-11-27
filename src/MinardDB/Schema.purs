@@ -16,6 +16,7 @@ type Table =
   , primaryKey :: Array String
   , foreignKeys :: Array ForeignKey
   , uniqueConstraints :: Array UniqueConstraint
+  , checks :: Array CheckConstraint
   , functionalDependencies :: Array FunctionalDependency
   }
 
@@ -75,6 +76,50 @@ instance showFKAction :: Show FKAction where
     SetNull -> "SetNull"
     Restrict -> "Restrict"
     NoAction -> "NoAction"
+
+-- | A `CHECK` constraint, column-level or table-level.
+-- |
+-- | `expression` is the surface text between the parentheses, always kept.
+-- | `predicate` is its structured reading, present only for the fragment a
+-- | downstream consumer can act on (see `CheckPredicate`). `Nothing` means
+-- | "there is a constraint here that we did not understand", which a consumer
+-- | must report and never treat as "no constraint".
+type CheckConstraint =
+  { name :: Maybe String
+  , expression :: String
+  , predicate :: Maybe CheckPredicate
+  }
+
+-- | The checks with a structured reading: one column against integer
+-- | literals. This is the fragment that lowers to a refinement type on the
+-- | decoded field, `{ v : Int | a <= v && v <= b }`.
+data CheckPredicate
+  = CheckBetween String Int Int
+  | CheckCompare String CheckOp Int
+
+derive instance eqCheckPredicate :: Eq CheckPredicate
+instance showCheckPredicate :: Show CheckPredicate where
+  show = case _ of
+    CheckBetween c lo hi -> "CheckBetween " <> show c <> " " <> show lo <> " " <> show hi
+    CheckCompare c op n -> "CheckCompare " <> show c <> " " <> show op <> " " <> show n
+
+data CheckOp = CkEq | CkNe | CkLt | CkLe | CkGt | CkGe
+
+derive instance eqCheckOp :: Eq CheckOp
+instance showCheckOp :: Show CheckOp where
+  show = case _ of
+    CkEq -> "CkEq"
+    CkNe -> "CkNe"
+    CkLt -> "CkLt"
+    CkLe -> "CkLe"
+    CkGt -> "CkGt"
+    CkGe -> "CkGe"
+
+-- | The column a structured check constrains.
+checkColumn :: CheckPredicate -> String
+checkColumn = case _ of
+  CheckBetween c _ _ -> c
+  CheckCompare c _ _ -> c
 
 type UniqueConstraint =
   { columns :: Array String }

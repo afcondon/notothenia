@@ -10,7 +10,8 @@ import Data.Maybe (Maybe(..))
 import Data.Traversable (traverse)
 import Foreign.Object (Object)
 import Foreign.Object as Object
-import MinardDB.Schema (Column, FDSource(..), FKAction(..), ForeignKey, FunctionalDependency, PGType(..), Schema, Table, UniqueConstraint)
+import MinardDB.Migration.SQL (readCheck)
+import MinardDB.Schema (CheckConstraint, Column, FDSource(..), FKAction(..), ForeignKey, FunctionalDependency, PGType(..), Schema, Table, UniqueConstraint)
 
 -- | Parse a Schema-shaped JSON blob (produced by tools/introspect-duckdb.py)
 -- | into a Schema value (declared FKs only).
@@ -93,10 +94,23 @@ parseTable includeInferred j = do
     Just fdj -> case toArray fdj of
       Just arr -> traverse parseFD arr
       Nothing -> Right []
+  checks <- case Object.lookup "checks" obj of
+    Nothing -> Right []
+    Just cj -> case toArray cj of
+      Just arr -> traverse parseCheck arr
+      Nothing -> Right []
   let foreignKeys = if includeInferred
         then declaredFKs <> inferredFKs
         else declaredFKs
-  pure { name, schemaName, columns, primaryKey, foreignKeys, uniqueConstraints, functionalDependencies }
+  pure { name, schemaName, columns, primaryKey, foreignKeys, uniqueConstraints, checks, functionalDependencies }
+
+-- | `{ "name": "zone_target_temp_check", "expression": "((target_temp >= 50) AND ...)" }`.
+-- | The name is optional; the structured reading is recovered from the text.
+parseCheck :: Json -> Either String CheckConstraint
+parseCheck j = do
+  obj <- j # toObject # note "check is not an object"
+  expression <- objString obj "expression"
+  pure (readCheck (Object.lookup "name" obj >>= toString) expression)
 
 parseColumn :: Json -> Either String Column
 parseColumn j = do

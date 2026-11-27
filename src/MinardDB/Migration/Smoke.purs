@@ -53,6 +53,7 @@ usersTable =
   , primaryKey: [ "id" ]
   , foreignKeys: []
   , uniqueConstraints: []
+  , checks: []
   , functionalDependencies: []
   }
 
@@ -67,6 +68,7 @@ postsTable =
   , primaryKey: [ "id" ]
   , foreignKeys: []
   , uniqueConstraints: []
+  , checks: []
   , functionalDependencies: []
   }
 

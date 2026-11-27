@@ -187,6 +187,7 @@ assemble name fields =
   , primaryKey: Array.mapMaybe (\f -> if f.attrs.pk then Just f.name else Nothing) fields
   , foreignKeys: Array.mapMaybe toFK fields
   , uniqueConstraints: Array.mapMaybe toUnique fields
+  , checks: []
   , functionalDependencies: []
   }
   where

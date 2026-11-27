@@ -34,6 +34,7 @@ smokeSchema =
         , primaryKey: [ "id" ]
         , foreignKeys: []
         , uniqueConstraints: [ { columns: [ "name" ] } ]
+        , checks: []
         , functionalDependencies: []
         }
       , { name: "snapshots"
@@ -53,6 +54,7 @@ smokeSchema =
               }
             ]
         , uniqueConstraints: []
+        , checks: []
         , functionalDependencies: []
         }
       , { name: "packages"
@@ -72,6 +74,7 @@ smokeSchema =
               }
             ]
         , uniqueConstraints: []
+        , checks: []
         , functionalDependencies: []
         }
       ]
@@ -98,6 +101,7 @@ cyclicSchema =
               }
             ]
         , uniqueConstraints: []
+        , checks: []
         , functionalDependencies: []
         }
       , { name: "thing_b"
@@ -116,6 +120,7 @@ cyclicSchema =
               }
             ]
         , uniqueConstraints: []
+        , checks: []
         , functionalDependencies: []
         }
       ]
@@ -155,6 +160,7 @@ denormalizedSchema =
         , primaryKey: [ "id" ]
         , foreignKeys: []
         , uniqueConstraints: []
+        , checks: []
         , functionalDependencies:
             [ { determinant: [ "zip" ]
               , dependent: [ "city" ]

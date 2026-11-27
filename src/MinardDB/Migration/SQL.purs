@@ -26,8 +26,11 @@
 -- |
 -- | `--` line comments and `/* … */` block comments are stripped.
 -- |
--- | What we do NOT handle (deliberately): generated columns, CHECK
--- | constraints, indexes, views, triggers, CTE-based DDL, sequences,
+-- | CHECK constraints are kept (column-level and table-level): their text
+-- | always, and a structured reading where the expression is one column
+-- | against integer literals. See `checkClause`.
+-- |
+-- | What we do NOT handle (deliberately): generated columns, indexes, views, triggers, CTE-based DDL, sequences,
 -- | extensions, EXTENSION-IF-NOT-EXISTS, COMMENT ON, vendor-specific
 -- | dialects. The proof pipeline doesn't need them; if a real schema
 -- | dump exercises them, the parser will fail with a positional error
@@ -36,11 +39,13 @@ module MinardDB.Migration.SQL
   ( parseSql
   , dbmateUp
   , schemaFromSql
+  , readCheck
   ) where
 
 import Prelude hiding (between)
 
 import Control.Alt ((<|>))
+import Control.Lazy (defer)
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..), fromMaybe)
@@ -50,7 +55,7 @@ import Data.String.CodeUnits (fromCharArray)
 import Data.String.Common (toLower)
 import MinardDB.Migration (Migration(..), MigrationSequence, applyMigration)
 import MinardDB.SQL.Lexer (identifierWith, integer, isAsciiDigit, keyword, keywords, lexeme, parens, rawWord, skipFiller, symbol)
-import MinardDB.Schema (Column, FKAction(..), ForeignKey, PGType(..), Schema, Table)
+import MinardDB.Schema (CheckConstraint, CheckOp(..), CheckPredicate(..), Column, FKAction(..), ForeignKey, PGType(..), Schema, Table)
 import Parsing (Parser, fail, parseErrorMessage, runParser)
 import Parsing.Combinators (choice, lookAhead, manyTill, option, optionMaybe, sepBy1, try)
 import Parsing.String (anyChar, char, eof, satisfy)
@@ -218,10 +223,12 @@ data TableItem
       , isPK :: Boolean
       , inlineUnique :: Boolean
       , inlineFK :: Maybe RefSpec
+      , inlineChecks :: Array CheckConstraint
       }
   | TIPrimaryKey (Array String)
   | TIForeignKey ForeignKey
   | TIUnique (Array String)
+  | TICheck CheckConstraint
 
 tableItem :: Parser String TableItem
 tableItem =
@@ -231,15 +238,21 @@ tableItem =
   where
   namedConstraint = do
     keyword "constraint"
-    _ <- identifier
-    constraintBody
+    name <- identifier
+    item <- constraintBody
+    pure case item of
+      TICheck c -> TICheck (c { name = Just name })
+      other -> other
 
 constraintBody :: Parser String TableItem
 constraintBody =
       try pkBody
   <|> try fkBody
-  <|> uqBody
+  <|> try uqBody
+  <|> ckBody
   where
+  ckBody = TICheck <$> checkClause
+
   pkBody = do
     keywords [ "primary", "key" ]
     cols <- parens columnList
@@ -278,8 +291,9 @@ columnDef = do
     defaultExpr = Array.findMap modDefault mods
     inlineFK = Array.findMap modRefs mods
     inlineUnique = Array.any isMUnique mods
+    inlineChecks = Array.mapMaybe modCheck mods
     col = { name, dataType: ty, nullable, defaultExpr }
-  pure (TIColumn { col, isPK, inlineUnique, inlineFK })
+  pure (TIColumn { col, isPK, inlineUnique, inlineFK, inlineChecks })
 
 isMPrimaryKey :: ColModifier -> Boolean
 isMPrimaryKey MPrimaryKey = true
@@ -301,6 +315,10 @@ modRefs :: ColModifier -> Maybe RefSpec
 modRefs (MRefs r) = Just r
 modRefs _ = Nothing
 
+modCheck :: ColModifier -> Maybe CheckConstraint
+modCheck (MCheck c) = Just c
+modCheck _ = Nothing
+
 data ColModifier
   = MNotNull
   | MNullable
@@ -308,6 +326,7 @@ data ColModifier
   | MUnique
   | MDefault String
   | MRefs RefSpec
+  | MCheck CheckConstraint
   | MIgnored
 
 columnModifier :: Parser String ColModifier
@@ -320,6 +339,7 @@ columnModifier = choice $ map try
   -- them so real DDL parses; they carry no information the RI model
   -- consumes. AUTOINCREMENT / AUTO_INCREMENT is the common one in the
   -- wild (SQLite, MySQL).
+  , MCheck <$> checkClause
   , keyword "autoincrement" *> pure MIgnored
   , keyword "auto_increment" *> pure MIgnored
   , do
@@ -343,6 +363,92 @@ columnModifier = choice $ map try
         , onUpdate: tail.onUpdate
         })
   ]
+
+-- | `CHECK ( <expression> )`, column-level or table-level.
+-- |
+-- | The expression's text is always kept. It is also read structurally where
+-- | it is one column against integer literals (`x BETWEEN a AND b`, `x >= a`);
+-- | anything else leaves `predicate` as `Nothing`, which downstream means
+-- | "a constraint we did not understand", never "no constraint".
+checkClause :: Parser String CheckConstraint
+checkClause = do
+  keyword "check"
+  expression <- lexeme balancedParens
+  pure (readCheck Nothing expression)
+
+-- | A CHECK constraint from its expression text, read structurally where the
+-- | fragment allows. Also the entry point for catalog introspection, which
+-- | has the text (`pg_get_constraintdef`) and nothing else.
+readCheck :: Maybe String -> String -> CheckConstraint
+readCheck name expression =
+  { name
+  , expression: String.trim expression
+  , predicate: case runParser expression (skipFiller *> checkPredicate <* eof) of
+      Left _ -> Nothing
+      Right p -> Just p
+  }
+
+-- | The text between a `(` and its matching `)`, nested parentheses and
+-- | string literals included verbatim.
+balancedParens :: Parser String String
+balancedParens = char '(' *> go 0 ""
+  where
+  go depth acc = do
+    c <- anyChar
+    case c of
+      ')' | depth == 0 -> pure acc
+      ')' -> go (depth - 1) (acc <> ")")
+      '(' -> go (depth + 1) (acc <> "(")
+      '\'' -> do
+        cs <- Array.many (satisfy (_ /= '\''))
+        _ <- char '\''
+        go depth (acc <> "'" <> fromCharArray cs <> "'")
+      _ -> go depth (acc <> fromCharArray [ c ])
+
+-- | The structured fragment of CHECK expressions: one column against integer
+-- | literals, as written (`x BETWEEN 50 AND 300`, `x >= 1`) or as Postgres
+-- | prints it back from the catalog (`((x >= 50) AND (x <= 300))`).
+checkPredicate :: Parser String CheckPredicate
+checkPredicate = try conjunction <|> atom
+  where
+  -- `x >= lo AND x <= hi` on one column is the range it spells.
+  conjunction = defer \_ -> try (parens conjunction) <|> do
+    l <- atom
+    keyword "and"
+    r <- atom
+    case l, r of
+      CheckCompare c CkGe lo, CheckCompare c' CkLe hi | c == c' -> pure (CheckBetween c lo hi)
+      CheckCompare c CkLe hi, CheckCompare c' CkGe lo | c == c' -> pure (CheckBetween c lo hi)
+      _, _ -> fail "a conjunction outside the structured fragment"
+
+  atom = defer \_ -> try (parens atom) <|> try range <|> comparison
+
+  range = do
+    col <- identifier
+    keyword "between"
+    lo <- signedInteger
+    keyword "and"
+    hi <- signedInteger
+    pure (CheckBetween col lo hi)
+
+  comparison = do
+    col <- identifier
+    op <- choice $ map try
+      [ symbol ">=" *> pure CkGe
+      , symbol "<=" *> pure CkLe
+      , symbol "<>" *> pure CkNe
+      , symbol "!=" *> pure CkNe
+      , symbol ">" *> pure CkGt
+      , symbol "<" *> pure CkLt
+      , symbol "=" *> pure CkEq
+      ]
+    n <- signedInteger
+    pure (CheckCompare col op n)
+
+  signedInteger = defer \_ -> try (parens signedInteger) <|> do
+    negative <- option false (symbol "-" *> pure true)
+    n <- integer
+    pure (if negative then negate n else n)
 
 -- | A token of a default expression: string literal, numeric literal,
 -- | or a bareword optionally followed by a call argument list
@@ -441,6 +547,7 @@ assembleTable name items =
     tableFKs = Array.mapMaybe itemTableFK items
     inlineUniques = Array.mapMaybe itemInlineUnique items
     tableUniques = Array.mapMaybe itemTableUnique items
+    checks = Array.concatMap itemChecks items
   in
     { name
     , schemaName: "main"
@@ -448,8 +555,15 @@ assembleTable name items =
     , primaryKey
     , foreignKeys: inlineFKs <> tableFKs
     , uniqueConstraints: inlineUniques <> tableUniques
+    , checks
     , functionalDependencies: []
     }
+
+itemChecks :: TableItem -> Array CheckConstraint
+itemChecks = case _ of
+  TIColumn r -> r.inlineChecks
+  TICheck c -> [ c ]
+  _ -> []
 
 itemColumn :: TableItem -> Maybe Column
 itemColumn (TIColumn r) = Just r.col

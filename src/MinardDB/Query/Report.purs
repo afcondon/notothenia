@@ -232,6 +232,7 @@ blogSchema =
         , primaryKey: [ "id" ]
         , foreignKeys: []
         , uniqueConstraints: []
+        , checks: []
         , functionalDependencies: []
         }
       , { name: "posts"
@@ -243,6 +244,7 @@ blogSchema =
         , primaryKey: [ "id" ]
         , foreignKeys: []
         , uniqueConstraints: []
+        , checks: []
         , functionalDependencies: []
         }
       ]

@@ -70,6 +70,7 @@ import MinardDB.Properties (AlloyCheck, defaultProperties, interpretCommand)
 import MinardDB.Properties (CheckBody(..)) as P
 import MinardDB.Schema (Schema, Table)
 import MinardDB.Schema.Diff (describeDiff, diffSchemas)
+import MinardDB.Schema.JSON (parseSchema)
 import MinardDB.Intent (Directive, Waiver, applyIntent, intentErrors, matchWaiver, parseIntent, waivers)
 import Node.Encoding (Encoding(..))
 import Node.FS.Aff as FS
@@ -450,17 +451,19 @@ padR n s =
 -- CLI
 ------------------------------------------------------------------------
 
-data Source = FromSql String | FromYoga String
+data Source = FromSql String | FromYoga String | FromCatalog String
 
 sourcePath :: Source -> String
 sourcePath = case _ of
   FromSql f -> f
   FromYoga f -> f
+  FromCatalog f -> f
 
 sourceLabel :: Source -> String
 sourceLabel = case _ of
   FromSql f -> "DDL " <> f
   FromYoga f -> "yoga types " <> f
+  FromCatalog f -> "catalog " <> f
 
 type Opts =
   { source :: Maybe Source
@@ -484,6 +487,7 @@ parseArgs = go defaultOpts
       "--json" -> go (opts { json = true }) tail
       "--sql" -> withArg a tail \v rest -> go (opts { source = Just (FromSql v) }) rest
       "--yoga" -> withArg a tail \v rest -> go (opts { source = Just (FromYoga v) }) rest
+      "--catalog" -> withArg a tail \v rest -> go (opts { source = Just (FromCatalog v) }) rest
       "--against-yoga" -> withArg a tail \v rest -> go (opts { againstYoga = Just v }) rest
       "--intent" -> withArg a tail \v rest -> go (opts { intent = Just v }) rest
       other -> Left ("unknown argument: " <> other)
@@ -495,9 +499,11 @@ parseArgs = go defaultOpts
 usage :: String
 usage =
   joinWith "\n"
-    [ "usage: notothenia check (--sql FILE | --yoga FILE) [--intent FILE] [--against-yoga FILE] [--alloy] [--json]"
+    [ "usage: notothenia check (--sql FILE | --yoga FILE | --catalog FILE) [--intent FILE] [--against-yoga FILE] [--alloy] [--json]"
     , "  --sql FILE           parse a DDL file into a schema"
     , "  --yoga FILE          parse rowtype-yoga Table declarations into a schema"
+    , "  --catalog FILE       read a live database's schema, as the JSON that"
+    , "                       tools/introspect-postgres.sql (or introspect-duckdb.py) prints"
     , "  --intent FILE        merge declared intent (fk/fd/unique assertions, waivers) before checking"
     , "  --against-yoga FILE  also check the schema for drift vs these typed bindings"
     , "  --alloy              additionally run the Alloy proof catalog (BCNF, row-level acyclicity, …)"
@@ -550,6 +556,7 @@ loadSchema :: Source -> String -> Either String Schema
 loadSchema src txt = case src of
   FromSql f -> schemaFromSql (Path.basename f) txt
   FromYoga f -> parseYogaSchema (Path.basename f) txt
+  FromCatalog _ -> parseSchema txt
 
 -- | Read and parse the `--intent` file (if any), validating its
 -- | assertions against the base schema. `dirs` feeds `applyIntent`;
