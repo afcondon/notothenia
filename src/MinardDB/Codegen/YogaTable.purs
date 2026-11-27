@@ -26,6 +26,7 @@ module MinardDB.Codegen.YogaTable
   , emitModule
   , pgToPs
   , usedBaseImports
+  , pascal
   ) where
 
 import Prelude
