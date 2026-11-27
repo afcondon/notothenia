@@ -32,6 +32,7 @@ import Effect.Class (liftEffect)
 import Effect.Class.Console as Console
 import Effect.Exception as Exception
 import MinardDB.Codegen.Lps (emitLps)
+import MinardDB.Codegen.Ranges (emitSmt, emitTla)
 import MinardDB.Codegen.YogaTable (emitModule)
 import MinardDB.Migration.SQL (schemaFromSql)
 import MinardDB.Schema (Schema)
@@ -52,9 +53,13 @@ usage :: String
 usage = joinWith "\n"
   [ "usage: notothenia codegen yoga --sql FILE --module NAME --out FILE"
   , "       notothenia codegen lps  --sql FILE --module NAME --out FILE --spec FILE [--provenance TEXT]"
+  , "       notothenia codegen tla  --sql FILE --module NAME --out FILE [--provenance TEXT]"
+  , "       notothenia codegen smt  --sql FILE --module NAME --out FILE [--provenance TEXT]"
   , "  yoga   rowtype-yoga Table declarations for the schema"
   , "  lps    liquid-purescript refinements for the schema's CHECK constraints (--spec),"
   , "         and the PureScript data types they refine (--out)"
+  , "  tla    what each integer column may hold, as a TLA+ module named NAME"
+  , "  smt    the same as SMT-LIB definitions (NAME is recorded, not used)"
   ]
 
 main :: Effect Unit
@@ -67,6 +72,14 @@ main = do
       let made = emitLps { moduleName: name, provenance: fromMaybe "unrecorded" o.provenance } schema
       liftEffect (traverse_ (\u -> Console.error ("not expressed: " <> u)) made.unsupported)
       pure [ { path: o.out, text: made.purs }, { path: o.spec, text: made.spec } ]
+    Just { head: "tla", tail } -> withOpts tail \o -> generate o \name schema -> do
+      let made = emitTla { moduleName: name, provenance: fromMaybe "unrecorded" o.provenance } schema
+      liftEffect (traverse_ (\u -> Console.error ("not expressed: " <> u)) made.unsupported)
+      pure [ { path: o.out, text: made.text } ]
+    Just { head: "smt", tail } -> withOpts tail \o -> generate o \name schema -> do
+      let made = emitSmt { moduleName: name, provenance: fromMaybe "unrecorded" o.provenance } schema
+      liftEffect (traverse_ (\u -> Console.error ("not expressed: " <> u)) made.unsupported)
+      pure [ { path: o.out, text: made.text } ]
     _ -> die usage
 
 withOpts :: Array String -> (Opts -> Aff Unit) -> Effect Unit
