@@ -10,11 +10,31 @@
 -- |
 -- |   * a spec fragment (`.lps`): the row as a data type, one measure per
 -- |     column, a `<table>Valid` measure that is the conjunction of the
--- |     table's structured CHECKs, and the alias `<Table>Row` for a row known
--- |     to satisfy them;
--- |   * a PureScript module: the same data type, and `<table>Columns`, which
+-- |     table's structured CHECKs, the alias `<Table>Row` for a row known
+-- |     to satisfy them, and the specification of the table's decoder (below);
+-- |   * a PureScript module: the same data types, and `<table>Columns`, which
 -- |     hands a row record's columns on in constructor order. That function is
 -- |     the only place a column name meets a position.
+-- |
+-- | ## The decoder's specification is exact
+-- |
+-- | The decoder is the boundary where unchecked integers become a row the
+-- | rest of the code may rely on. The author writes its body, as
+-- | `decode<Table>`, in the module being verified; this generator writes what
+-- | it must satisfy, in three clauses, and each is there because a decoder
+-- | without it verified when it should not have:
+-- |
+-- |   * **sound**: a row it accepts satisfies the CHECKs. Alone, this is
+-- |     satisfied by a decoder that rejects everything.
+-- |   * **complete**: it accepts exactly when the columns satisfy the CHECKs.
+-- |     With soundness, still satisfied by a decoder that answers every valid
+-- |     row with the same valid row.
+-- |   * **faithful**: the row it accepts has the columns it was given.
+-- |
+-- | The spec language cannot name a constructor's payload in a refinement, so
+-- | faithfulness is stated through one total measure per column on the
+-- | decoder's result, with a placeholder value on rejection that no clause
+-- | reads (each use is guarded by `<table>Accepted`).
 -- |
 -- | liquid-purescript's fragment has `Int`, `Boolean` and declared data
 -- | types: no strings, no `Maybe`, no records. So only `NOT NULL` integer and
@@ -100,6 +120,29 @@ emitTable t =
           , ""
           , "type " <> typeName <> "Row = { r : " <> typeName <> " | " <> validName <> " r }"
           , ""
+          , "-- The decoder: what it returns, and what it is held to."
+          , "data " <> decodedName <> " = " <> rejectedName <> " | " <> acceptedName <> " " <> typeName
+          , ""
+          , "measure " <> acceptedMeasure <> " :: " <> decodedName <> " -> Boolean"
+          , "  " <> rejectedName <> " = false"
+          , "  " <> acceptedName <> " row = true"
+          , ""
+          , "measure " <> soundMeasure <> " :: " <> decodedName <> " -> Boolean"
+          , "  " <> rejectedName <> " = true"
+          , "  " <> acceptedName <> " row = " <> validName <> " row"
+          , ""
+          ]
+        <> Array.concatMap decodedMeasure fields
+        <>
+          [ "-- sound, complete and faithful, in that order"
+          , decoderName <> " :: "
+              <> String.joinWith " -> " (map (\c -> "{ " <> param c.name <> " : " <> specType c.dataType <> " }") fields)
+              <> " -> { decoded : " <> decodedName <> " | "
+              <> soundMeasure <> " decoded"
+              <> " && (" <> acceptedMeasure <> " decoded == (" <> validity <> "))"
+              <> " && (not (" <> acceptedMeasure <> " decoded) || (" <> faithful <> "))"
+              <> " }"
+          , ""
           ]
   , purs:
       [ "data " <> typeName <> " = " <> typeName <> " " <> String.joinWith " " (map (pursType <<< _.dataType) fields)
@@ -112,6 +155,9 @@ emitTable t =
       , "  -> a"
       , columnsName <> " row k = k " <> String.joinWith " " (map (\c -> "row." <> c.name) fields)
       , ""
+      , "-- | What `" <> decoderName <> "` returns. Its specification is in the spec file."
+      , "data " <> decodedName <> " = " <> rejectedName <> " | " <> acceptedName <> " " <> typeName
+      , ""
       ]
   , unsupported: columnNotes <> checkNotes
   }
@@ -120,6 +166,30 @@ emitTable t =
   lower = lowerFirst typeName
   validName = lower <> "Valid"
   columnsName = lower <> "Columns"
+  decodedName = typeName <> "Decoded"
+  rejectedName = typeName <> "Rejected"
+  acceptedName = typeName <> "Accepted"
+  acceptedMeasure = lower <> "Accepted"
+  soundMeasure = lower <> "Sound"
+  decoderName = "decode" <> typeName
+  decodedColumn c = lower <> "Decoded" <> pascal c.name
+
+  -- Total, so that the decoder's refinement can speak of the accepted row's
+  -- columns; the value on rejection is a placeholder nothing reads.
+  decodedMeasure c =
+    [ "measure " <> decodedColumn c <> " :: " <> decodedName <> " -> " <> specType c.dataType
+    , "  " <> rejectedName <> " = " <> placeholder c.dataType
+    , "  " <> acceptedName <> " row = " <> lower <> pascal c.name <> " row"
+    , ""
+    ]
+
+  placeholder = case _ of
+    PGBoolean -> "false"
+    _ -> "0"
+
+  faithful = case map (\c -> decodedColumn c <> " decoded == " <> param c.name) fields of
+    [] -> "true"
+    clauses -> String.joinWith " && " clauses
 
   fields = Array.filter expressible t.columns
   fieldNames = map _.name fields
@@ -192,7 +262,7 @@ literal n = if n < 0 then "(0 - " <> show (negate n) <> ")" else show n
 -- | a column may legitimately be called.
 param :: String -> String
 param name =
-  if Array.elem name [ "type", "data", "measure", "assume", "not", "true", "false" ] then name <> "_"
+  if Array.elem name [ "type", "data", "measure", "assume", "not", "true", "false", "decoded" ] then name <> "_"
   else name
 
 lowerFirst :: String -> String
