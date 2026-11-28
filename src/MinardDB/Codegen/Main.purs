@@ -31,7 +31,7 @@ import Effect.Aff (Aff, launchAff_, try)
 import Effect.Class (liftEffect)
 import Effect.Class.Console as Console
 import Effect.Exception as Exception
-import MinardDB.Codegen.Lps (emitLps)
+import MinardDB.Codegen.Lps (Rows(..), emitLps)
 import MinardDB.Codegen.Ranges (emitSmt, emitTla)
 import MinardDB.Codegen.YogaTable (emitModule)
 import MinardDB.Migration.SQL (schemaFromSql)
@@ -47,17 +47,20 @@ type Opts =
   , out :: Maybe String
   , spec :: Maybe String
   , provenance :: Maybe String
+  , rows :: Rows
   }
 
 usage :: String
 usage = joinWith "\n"
   [ "usage: notothenia codegen yoga --sql FILE --module NAME --out FILE"
-  , "       notothenia codegen lps  --sql FILE --module NAME --out FILE --spec FILE [--provenance TEXT]"
+  , "       notothenia codegen lps  --sql FILE --module NAME --out FILE --spec FILE [--provenance TEXT] [--rows constructors|records]"
   , "       notothenia codegen tla  --sql FILE --module NAME --out FILE [--provenance TEXT]"
   , "       notothenia codegen smt  --sql FILE --module NAME --out FILE [--provenance TEXT]"
   , "  yoga   rowtype-yoga Table declarations for the schema"
   , "  lps    liquid-purescript refinements for the schema's CHECK constraints (--spec),"
-  , "         and the PureScript data types they refine (--out)"
+  , "         and the PureScript data types they refine (--out). --rows records states a"
+  , "         row as a record (needs a liquid-purescript with records); the default,"
+  , "         constructors, states it as a data type with a positional step"
   , "  tla    what each integer column may hold, as a TLA+ module named NAME"
   , "  smt    the same as SMT-LIB definitions (NAME is recorded, not used)"
   ]
@@ -69,7 +72,7 @@ main = do
     Just { head: "yoga", tail } -> withOpts tail \o -> generate o \name schema ->
       pure [ { path: o.out, text: emitModule name schema } ]
     Just { head: "lps", tail } -> withOpts tail \o -> generate o \name schema -> do
-      let made = emitLps { moduleName: name, provenance: fromMaybe "unrecorded" o.provenance } schema
+      let made = emitLps { moduleName: name, provenance: fromMaybe "unrecorded" o.provenance, rows: o.rows } schema
       liftEffect (traverse_ (\u -> Console.error ("not expressed: " <> u)) made.unsupported)
       pure [ { path: o.out, text: made.purs }, { path: o.spec, text: made.spec } ]
     Just { head: "tla", tail } -> withOpts tail \o -> generate o \name schema -> do
@@ -83,7 +86,7 @@ main = do
     _ -> die usage
 
 withOpts :: Array String -> (Opts -> Aff Unit) -> Effect Unit
-withOpts args k = case go { sql: Nothing, moduleName: Nothing, out: Nothing, spec: Nothing, provenance: Nothing } args of
+withOpts args k = case go { sql: Nothing, moduleName: Nothing, out: Nothing, spec: Nothing, provenance: Nothing, rows: Constructors } args of
   Left err -> die (err <> "\n" <> usage)
   Right o -> launchAff_ (k o)
   where
@@ -97,6 +100,10 @@ withOpts args k = case go { sql: Nothing, moduleName: Nothing, out: Nothing, spe
         "--out" -> go (o { out = Just v }) rest
         "--spec" -> go (o { spec = Just v }) rest
         "--provenance" -> go (o { provenance = Just v }) rest
+        "--rows" -> case v of
+          "records" -> go (o { rows = Records }) rest
+          "constructors" -> go (o { rows = Constructors }) rest
+          other -> Left ("--rows takes constructors or records, not " <> other)
         other -> Left ("unknown argument: " <> other)
 
 -- | Read the DDL, run one generator over it, write what it produced. A file

@@ -31,6 +31,11 @@
 -- |     row with the same valid row.
 -- |   * **faithful**: the row it accepts has the columns it was given.
 -- |
+-- | In the `Records` form soundness is not a clause but a type: the accepted
+-- | row's fields carry the CHECKs as refinements, and liquid-purescript makes
+-- | a refined constructor field an obligation where the value is built and
+-- | an assumption where it is matched.
+-- |
 -- | The spec language cannot name a constructor's payload in a refinement, so
 -- | faithfulness is stated through one total measure per column on the
 -- | decoder's result, with a placeholder value on rejection that no clause
@@ -43,8 +48,23 @@
 -- | **Everything else is listed in `unsupported`**, which the caller must
 -- | show; nothing is dropped silently, and an unread CHECK is never taken to
 -- | mean an unconstrained column.
+-- |
+-- | ## Two forms of a row
+-- |
+-- | `Constructors` is the form above: `data Zone = Zone Int Int Int Boolean`,
+-- | with a measure per column. It is what a liquid-purescript without records
+-- | can verify, and it costs a positional step: `<table>Columns` turns a row
+-- | record into constructor order, the verifier never sees that function, and
+-- | two columns of one type swapped in it pass every proof.
+-- |
+-- | `Records` has no positions. The row is a record in the spec as it is in
+-- | PureScript; a CHECK is a refinement on its field; the decoder takes the
+-- | row record itself and every clause of its specification names columns.
+-- | There is no `<table>Columns` to get wrong. It needs a liquid-purescript
+-- | with records.
 module MinardDB.Codegen.Lps
   ( Generated
+  , Rows(..)
   , emitLps
   ) where
 
@@ -56,6 +76,13 @@ import Data.String as String
 import MinardDB.Codegen.YogaTable (pascal)
 import MinardDB.Schema (CheckConstraint, CheckOp(..), CheckPredicate(..), Column, PGType(..), Schema, Table, checkColumn)
 
+-- | How a row is stated. See the module header.
+data Rows
+  = Constructors
+  | Records
+
+derive instance eqRows :: Eq Rows
+
 type Generated =
   { spec :: String
   , purs :: String
@@ -65,14 +92,14 @@ type Generated =
 
 -- | `provenance` is written into both headers verbatim. Give it something a
 -- | build can recompute (a hash of the DDL), so a stale file is detectable.
-emitLps :: { moduleName :: String, provenance :: String } -> Schema -> Generated
+emitLps :: { moduleName :: String, provenance :: String, rows :: Rows } -> Schema -> Generated
 emitLps settings schema =
   { spec: String.joinWith "\n" (specHeader <> Array.concatMap (_.spec) tables) <> "\n"
   , purs: String.joinWith "\n" (pursHeader <> Array.concatMap (_.purs) tables) <> "\n"
   , unsupported
   }
   where
-  tables = map emitTable schema.tables
+  tables = map (if settings.rows == Records then emitRecordTable else emitTable) schema.tables
   unsupported = Array.concatMap (_.unsupported) tables
 
   provenanceLines prefix =
@@ -82,11 +109,19 @@ emitLps settings schema =
 
   specHeader =
     provenanceLines "--"
-      <> [ "--"
-        , "-- Each table's row as a data type, a measure per column, and the table's"
-        , "-- CHECK constraints as one `Valid` measure. A value of the `Row` alias is a"
-        , "-- row those constraints are known to hold of."
-        ]
+      <> [ "--" ]
+      <>
+        ( if settings.rows == Records then
+            [ "-- Each table's row as a record, twice: `<Table>Columns` as it is read, and"
+            , "-- `<Table>` with each CHECK constraint as a refinement on its field; and the"
+            , "-- specification of the table's decoder."
+            ]
+          else
+            [ "-- Each table's row as a data type, a measure per column, and the table's"
+            , "-- CHECK constraints as one `Valid` measure. A value of the `Row` alias is a"
+            , "-- row those constraints are known to hold of."
+            ]
+        )
       <> unsupportedLines
       <> [ "" ]
 
@@ -99,8 +134,9 @@ emitLps settings schema =
   pursHeader =
     provenanceLines "-- |"
       <> [ "-- |"
-        , "-- | The data types `" <> settings.moduleName <> "`'s spec file refines, and the one"
-        , "-- | function per table that turns a row record into constructor order."
+        , "-- | The data types `" <> settings.moduleName <> "`'s spec file refines" <>
+            (if settings.rows == Records then "." else ", and the one")
+        , "-- | " <> (if settings.rows == Records then "A row is a record here and in the spec; nothing is positional." else "function per table that turns a row record into constructor order.")
         , "module " <> settings.moduleName <> " where"
         , ""
         ]
@@ -224,6 +260,103 @@ emitTable t =
       | Array.elem (checkColumn p) fieldNames -> Nothing
       | otherwise -> Just ("CHECK (" <> c.expression <> ") on " <> t.name <> ": its column is not a field of " <> typeName <> "; NOT part of " <> validName)
 
+-- | A table in the record form.
+emitRecordTable :: Table -> TableOut
+emitRecordTable t =
+  { spec:
+      [ "-- A `" <> t.name <> "` row as it is read: the columns, nothing known of them."
+      , "type " <> columnsName <> " = { " <> String.joinWith ", " (map (\c -> c.name <> " :: " <> specType c.dataType) fields) <> " }"
+      , ""
+      , "-- A `" <> t.name <> "` row the schema's CHECK constraints hold of."
+      , "type " <> typeName <> " = { " <> String.joinWith ", " (map refinedField fields) <> " }"
+      , ""
+      , "-- The decoder: what it returns, and what it is held to."
+      , "data " <> decodedName <> " = " <> rejectedName <> " | " <> acceptedName <> " " <> typeName
+      , ""
+      , "measure " <> acceptedMeasure <> " :: " <> decodedName <> " -> Boolean"
+      , "  " <> rejectedName <> " = false"
+      , "  " <> acceptedName <> " accepted = true"
+      , ""
+      ]
+        <> Array.concatMap decodedMeasure fields
+        <>
+          [ "-- complete and faithful, every clause naming its columns. Sound is not a"
+          , "-- clause: `" <> acceptedName <> "` carries a `" <> typeName <> "`, whose fields are refined, so"
+          , "-- building one obliges the decoder to prove the CHECKs of what it accepts."
+          , decoderName <> " :: { row : " <> columnsName <> " } -> { decoded : " <> decodedName <> " | "
+              <> "(" <> acceptedMeasure <> " decoded == (" <> validOf (\c -> "row." <> c) <> "))"
+              <> " && (not (" <> acceptedMeasure <> " decoded) || (" <> faithful <> "))"
+              <> " }"
+          , ""
+          ]
+  , purs:
+      [ "-- | A `" <> t.name <> "` row's columns that the verifier can reason about."
+      , "type " <> typeName <> " = { " <> String.joinWith ", " (map (\c -> c.name <> " :: " <> pursType c.dataType) fields) <> " }"
+      , ""
+      , "-- | What `" <> decoderName <> "` returns. Its specification is in the spec file."
+      , "data " <> decodedName <> " = " <> rejectedName <> " | " <> acceptedName <> " " <> typeName
+      , ""
+      ]
+  , unsupported: columnNotes <> checkNotes
+  }
+  where
+  typeName = pascal t.name
+  lower = lowerFirst typeName
+  columnsName = typeName <> "Columns"
+  decodedName = typeName <> "Decoded"
+  rejectedName = typeName <> "Rejected"
+  acceptedName = typeName <> "Accepted"
+  acceptedMeasure = lower <> "Accepted"
+  decoderName = "decode" <> typeName
+  decodedColumnNamed name = lower <> "Decoded" <> pascal name <> " decoded"
+
+  fields = Array.filter expressible t.columns
+  fieldNames = map _.name fields
+
+  -- The structured checks whose column is a field, each as a function of how
+  -- the column is to be written.
+  readChecks = Array.filter (\p -> Array.elem (checkColumn p) fieldNames) (Array.mapMaybe _.predicate t.checks)
+
+  checksOn name = Array.filter (\p -> checkColumn p == name) readChecks
+
+  refinedField c = case checksOn c.name of
+    [] -> c.name <> " :: " <> specType c.dataType
+    checks -> c.name <> " :: { v : " <> specType c.dataType <> " | "
+      <> String.joinWith " && " (map (predicateWith (const "v")) checks)
+      <> " }"
+
+  validOf write = case readChecks of
+    [] -> "true"
+    checks -> String.joinWith " && " (map (predicateWith write) checks)
+
+  decodedMeasure c =
+    [ "measure " <> lower <> "Decoded" <> pascal c.name <> " :: " <> decodedName <> " -> " <> specType c.dataType
+    , "  " <> rejectedName <> " = " <> placeholder c.dataType
+    , "  " <> acceptedName <> " accepted = accepted." <> c.name
+    , ""
+    ]
+
+  placeholder = case _ of
+    PGBoolean -> "false"
+    _ -> "0"
+
+  faithful = case map (\c -> decodedColumnNamed c.name <> " == row." <> c.name) fields of
+    [] -> "true"
+    clauses -> String.joinWith " && " clauses
+
+  columnNotes = Array.mapMaybe columnNote t.columns
+  columnNote c
+    | expressible c = Nothing
+    | c.nullable = Just ("column " <> t.name <> "." <> c.name <> ": nullable (the fragment has no Maybe); not a field of " <> typeName)
+    | otherwise = Just ("column " <> t.name <> "." <> c.name <> ": type " <> show c.dataType <> " is not Int or Boolean; not a field of " <> typeName)
+
+  checkNotes = Array.mapMaybe checkNote t.checks
+  checkNote c = case c.predicate of
+    Nothing -> Just ("CHECK (" <> c.expression <> ") on " <> t.name <> ": not a single-column integer range or comparison; NOT a refinement of " <> typeName)
+    Just p
+      | Array.elem (checkColumn p) fieldNames -> Nothing
+      | otherwise -> Just ("CHECK (" <> c.expression <> ") on " <> t.name <> ": its column is not a field of " <> typeName <> "; NOT a refinement of " <> typeName)
+
 -- | A column the fragment can hold: present in every row, and an integer or
 -- | a boolean.
 expressible :: Column -> Boolean
@@ -242,9 +375,14 @@ pursType :: PGType -> String
 pursType = specType
 
 predicateTerm :: CheckPredicate -> String
-predicateTerm = case _ of
-  CheckBetween c lo hi -> "(" <> literal lo <> " <= " <> param c <> " && " <> param c <> " <= " <> literal hi <> ")"
-  CheckCompare c op n -> "(" <> param c <> " " <> opText op <> " " <> literal n <> ")"
+predicateTerm = predicateWith param
+
+-- | A check as a term, the column written however the caller says: a pattern
+-- | variable, a refinement's `v`, a field of a named record.
+predicateWith :: (String -> String) -> CheckPredicate -> String
+predicateWith write = case _ of
+  CheckBetween c lo hi -> "(" <> literal lo <> " <= " <> write c <> " && " <> write c <> " <= " <> literal hi <> ")"
+  CheckCompare c op n -> "(" <> write c <> " " <> opText op <> " " <> literal n <> ")"
   where
   opText = case _ of
     CkEq -> "=="
